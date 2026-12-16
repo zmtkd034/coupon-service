@@ -138,12 +138,17 @@ Resources:
   # ---------- Security Groups ----------
   SgAlb:
     Type: AWS::EC2::SecurityGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_260
+            comment: "Public web service: the ALB must accept HTTP from the internet (HTTPS needs a domain/ACM - see README roadmap)"
     Properties:
       GroupName: coupon-alb-sg
       GroupDescription: ALB - HTTP from internet
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: Public HTTP to ALB }
 
   SgWeb:
     Type: AWS::EC2::SecurityGroup
@@ -152,7 +157,7 @@ Resources:
       GroupDescription: Frontend nginx - HTTP from ALB only
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref SgAlb }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref SgAlb, Description: HTTP from ALB only }
 
   SgApi:
     Type: AWS::EC2::SecurityGroup
@@ -161,7 +166,7 @@ Resources:
       GroupDescription: Backend API - 8000 from ALB only
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - { IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref SgAlb }
+        - { IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref SgAlb, Description: API from ALB only }
 
   SgDb:
     Type: AWS::EC2::SecurityGroup
@@ -170,7 +175,7 @@ Resources:
       GroupDescription: RDS PostgreSQL - 5432 from API only
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref SgApi }
+        - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref SgApi, Description: PostgreSQL from backend only }
 
   SgCache:
     Type: AWS::EC2::SecurityGroup
@@ -179,7 +184,7 @@ Resources:
       GroupDescription: ElastiCache Valkey - 6379 from API only
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - { IpProtocol: tcp, FromPort: 6379, ToPort: 6379, SourceSecurityGroupId: !Ref SgApi }
+        - { IpProtocol: tcp, FromPort: 6379, ToPort: 6379, SourceSecurityGroupId: !Ref SgApi, Description: Cache from backend only }
 
   # ---------- IAM (SSM Session Manager + read DB password) ----------
   InstanceRole:
@@ -216,6 +221,13 @@ Resources:
 
   Db:
     Type: AWS::RDS::DBInstance
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_157
+            comment: "Lab cost: single-AZ. Multi-AZ is on the roadmap"
+          - id: CKV_AWS_118
+            comment: "Lab cost: enhanced monitoring off"
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Properties:
@@ -232,6 +244,7 @@ Resources:
       DBSubnetGroupName: !Ref DbSubnetGroup
       VPCSecurityGroups: [!Ref SgDb]
       PubliclyAccessible: false
+      EnableIAMDatabaseAuthentication: true
       BackupRetentionPeriod: 0
       DeletionProtection: false
 
@@ -243,6 +256,11 @@ Resources:
 
   Cache:
     Type: AWS::ElastiCache::ReplicationGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_31
+            comment: "In-transit TLS and at-rest encryption are on; AUTH token is on the roadmap (needs app change)"
     Properties:
       ReplicationGroupId: coupon-cache
       ReplicationGroupDescription: coupon stock cache
@@ -257,6 +275,16 @@ Resources:
       AtRestEncryptionEnabled: true
 
   # ---------- Servers ----------
+  # IMDSv2 only (blocks SSRF-style credential theft via the metadata service)
+  ServerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+
   BackendInstance:
     Type: AWS::EC2::Instance
     DependsOn: [PrivateDefaultRoute, PrivateSubnetARta]
@@ -264,6 +292,9 @@ Resources:
       ImageId: !Ref AmiId
       InstanceType: !Ref InstanceType
       IamInstanceProfile: !Ref InstanceProfile
+      LaunchTemplate:
+        LaunchTemplateId: !Ref ServerLaunchTemplate
+        Version: !GetAtt ServerLaunchTemplate.LatestVersionNumber
       SubnetId: !Ref PrivateSubnetA
       SecurityGroupIds: [!Ref SgApi]
       Tags: [{ Key: Name, Value: coupon-backend }]
@@ -303,17 +334,17 @@ Resources:
 
   FrontendInstance:
     Type: AWS::EC2::Instance
-    DependsOn: [PublicDefaultRoute, PublicSubnetARta]
+    DependsOn: [PrivateDefaultRoute, PrivateSubnetARta]
     Properties:
       ImageId: !Ref AmiId
       InstanceType: !Ref InstanceType
       IamInstanceProfile: !Ref InstanceProfile
-      NetworkInterfaces:
-        # Public IP for outbound package installs; inbound is limited to the ALB by the web SG.
-        - DeviceIndex: "0"
-          SubnetId: !Ref PublicSubnetA
-          AssociatePublicIpAddress: true
-          GroupSet: [!Ref SgWeb]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref ServerLaunchTemplate
+        Version: !GetAtt ServerLaunchTemplate.LatestVersionNumber
+      # Private subnet, no public IP: outbound via NAT, inbound only from the ALB (web SG).
+      SubnetId: !Ref PrivateSubnetA
+      SecurityGroupIds: [!Ref SgWeb]
       Tags: [{ Key: Name, Value: coupon-frontend }]
       UserData:
         Fn::Base64: !Sub |
@@ -354,6 +385,11 @@ Resources:
 
   Alb:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_91
+            comment: "Lab cost: no access-log bucket"
     DependsOn: IgwAttach
     Properties:
       Name: coupon-alb
@@ -361,9 +397,18 @@ Resources:
       Type: application
       Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetC]
       SecurityGroups: [!Ref SgAlb]
+      LoadBalancerAttributes:
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: "true" }
 
   HttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_2
+            comment: "No custom domain/ACM certificate in the lab; HTTPS is on the roadmap"
+          - id: CKV_AWS_103
+            comment: "Same as CKV_AWS_2 (no TLS listener yet)"
     Properties:
       LoadBalancerArn: !Ref Alb
       Protocol: HTTP
