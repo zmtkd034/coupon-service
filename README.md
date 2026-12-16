@@ -8,7 +8,7 @@
 | 항목 | 내용 |
 |---|---|
 | 기간 | 2026.10 (부트캠프 팀 프로젝트 · 10/21 발표) |
-| 형태 | 팀 프로젝트 |
+| 형태 | 팀 프로젝트 (3명) · 팀 저장소가 따로 남아 있지 않아 프로젝트 코드를 개인 계정에 정리 |
 | **내 담당** | **RDS 이중화(Multi-AZ)** · **테스트 설계·수행** (조회 부하 · 선착순 · 중복 발급 · 백엔드 장애 · DB 장애) |
 | 핵심 | 동시성 제어(행 잠금 + UNIQUE) · 캐시 장애 대비 · 비밀값 SSM 관리 · IaC 배포 · 부하 검증 |
 
@@ -27,21 +27,26 @@ flowchart TB
         end
         subgraph PRI["사설 서브넷 A / C"]
             FE[Frontend EC2<br/>nginx :80]
-            BE[Backend EC2<br/>FastAPI :8000]
-            DB[(RDS PostgreSQL<br/>저장 암호화 · IAM 인증)]
+            BE1[Backend EC2 #1 · 2a<br/>FastAPI :8000]
+            BE2[Backend EC2 #2 · 2b<br/>FastAPI :8000]
+            DB[(RDS PostgreSQL Multi-AZ<br/>Primary 2a · Standby 2b)]
             CA[(ElastiCache Valkey<br/>저장 · 전송 TLS 암호화)]
         end
     end
 
     ALB -->|"/"| FE
-    ALB -->|"/api/*"| BE
-    BE -->|5432| DB
-    BE -->|6379| CA
+    ALB -->|"/api/*"| BE1
+    ALB -->|"/api/*"| BE2
+    BE1 -->|발급 5432| DB
+    BE2 -->|발급 5432| DB
+    BE1 -->|조회 6379| CA
+    BE2 -->|조회 6379| CA
+    BE1 -. DB 비밀번호 조회 .-> SSM[[SSM Parameter Store<br/>SecureString]]
+    BE2 -.-> SSM
     FE -. 패키지 설치 .-> NAT
-    BE -. 패키지 설치 .-> NAT
-    BE -. DB 비밀번호 조회 .-> SSM[[SSM Parameter Store<br/>SecureString]]
 ```
 
+- 그림은 **테스트 당시 구성**(백엔드 2대 · RDS Multi-AZ) 기준입니다
 - **CloudFormation 한 장**(`infra/coupon-stack.yaml`)으로 VPC · 퍼블릭/사설 서브넷 · IGW · NAT · ALB(경로 규칙) · EC2 2대 · RDS · ElastiCache · IAM Role · 보안 그룹을 생성
 - 보안 그룹은 **계층별 체인**: 인터넷 → ALB → (Frontend / Backend) → (DB / Cache), 각 계층은 **바로 앞 계층의 SG만 허용**
 - 서버는 모두 **사설 서브넷 · 공인 IP 없음**, 키 페어 없이 **SSM Session Manager**로 접속, **IMDSv2 강제**
