@@ -15,29 +15,35 @@
 
 ## 🏗 아키텍처
 
-```
-              인터넷
-                │ HTTP :80
-        ┌───────▼────────┐  SG: 0.0.0.0/0 → 80
-        │      ALB       │  (퍼블릭 서브넷 A/C)
-        └───┬────────┬───┘
-     /      │        │  /api/*
-   ┌────────▼──┐  ┌──▼──────────┐
-   │ Frontend  │  │  Backend    │  사설 서브넷 · SG: ALB에서만 허용
-   │ nginx :80 │  │ FastAPI:8000│  IAM Role: SSM Session Manager + 파라미터 조회
-   └───────────┘  └──┬───────┬──┘
-                     │5432   │6379   (Backend SG에서만 허용)
-            ┌────────▼──┐ ┌──▼──────────────┐
-            │ RDS        │ │ ElastiCache     │
-            │ PostgreSQL │ │ Redis (TLS)     │
-            │ 암호화     │ │ 저장·전송 암호화 │
-            └────────────┘ └─────────────────┘
-   사설 서브넷 → NAT Gateway → 인터넷 (패키지 설치)
+```mermaid
+flowchart TB
+    U([사용자]) -->|HTTP :80| ALB
+
+    subgraph VPC["VPC 10.0.0.0/16"]
+        subgraph PUB["퍼블릭 서브넷 A / C"]
+            ALB[Application Load Balancer<br/>SG: 0.0.0.0/0 → 80]
+            NAT[NAT Gateway]
+        end
+        subgraph PRI["사설 서브넷 A / C"]
+            FE[Frontend EC2<br/>nginx :80]
+            BE[Backend EC2<br/>FastAPI :8000]
+            DB[(RDS PostgreSQL<br/>저장 암호화 · IAM 인증)]
+            CA[(ElastiCache Valkey<br/>저장 · 전송 TLS 암호화)]
+        end
+    end
+
+    ALB -->|"/"| FE
+    ALB -->|"/api/*"| BE
+    BE -->|5432| DB
+    BE -->|6379| CA
+    FE -. 패키지 설치 .-> NAT
+    BE -. 패키지 설치 .-> NAT
+    BE -. DB 비밀번호 조회 .-> SSM[[SSM Parameter Store<br/>SecureString]]
 ```
 
-- **CloudFormation 한 장**(`infra/coupon-stack.yaml`)으로 VPC · 퍼블릭/사설 서브넷 · IGW · NAT · ALB(리스너 규칙) · EC2 2대 · RDS · ElastiCache · IAM Role · 보안 그룹을 생성
-- 보안 그룹은 **계층별 체인**: 인터넷 → ALB → (Frontend / Backend) → (DB / Redis), 각 계층은 **바로 앞 계층의 SG만 허용**
-- EC2는 **키 페어 없이 SSM Session Manager**로 접속, AMI는 SSM 공개 파라미터로 최신 Amazon Linux 2023 조회
+- **CloudFormation 한 장**(`infra/coupon-stack.yaml`)으로 VPC · 퍼블릭/사설 서브넷 · IGW · NAT · ALB(경로 규칙) · EC2 2대 · RDS · ElastiCache · IAM Role · 보안 그룹을 생성
+- 보안 그룹은 **계층별 체인**: 인터넷 → ALB → (Frontend / Backend) → (DB / Cache), 각 계층은 **바로 앞 계층의 SG만 허용**
+- 서버는 모두 **사설 서브넷 · 공인 IP 없음**, 키 페어 없이 **SSM Session Manager**로 접속, **IMDSv2 강제**
 
 ---
 
@@ -46,9 +52,10 @@
 |---|---|
 | Backend | Python 3.11 · FastAPI · psycopg 3 (ConnectionPool) · redis-py |
 | Frontend | HTML · CSS · JavaScript · nginx |
-| Data | Amazon RDS for PostgreSQL · Amazon ElastiCache for Redis |
+| Data | Amazon RDS for PostgreSQL · Amazon ElastiCache (Valkey, Redis 호환) |
 | Infra (IaC) | AWS CloudFormation · VPC · ALB · EC2 · NAT · IAM · SSM Parameter Store |
 | Test · CI | pytest · GitHub Actions (Postgres 서비스 컨테이너) · ruff · k6 |
+| Security (DevSecOps) | bandit (SAST) · pip-audit (SCA) · checkov · cfn-lint (IaC 점검) |
 
 ---
 
@@ -61,17 +68,19 @@
 - 결과를 HTTP 상태로 구분: **201 발급 / 409 중복 / 410 소진 / 404 없는 이벤트**
 
 ### 2. 캐시와 장애 대비 (Graceful Degradation)
-- 재고 조회는 Redis 캐시(TTL) → 없으면 DB 조회 후 캐시 저장
+- 재고 조회는 Redis 캐시(Valkey, TTL) → 없으면 DB 조회 후 캐시 저장
 - 발급 COMMIT **이후** 캐시 무효화 → 캐시가 실제 재고보다 앞서지 않음
 - **Redis가 죽어도 예외를 밖으로 내지 않고 DB 조회로 대체** (서비스는 계속 동작)
 - `/api/stats`로 cache hit/miss/error, 발급 결과 카운터 확인
 
 ### 3. 보안 설계
 - DB 비밀번호는 코드·환경파일에 두지 않고 **SSM Parameter Store(SecureString)** 에서 조회 (EC2 IAM Role로 접근)
-- RDS **저장 암호화**, Redis **저장·전송(TLS) 암호화**, DB 접속 `sslmode=require`
+- RDS **저장 암호화 · IAM DB 인증**, 캐시 **저장·전송(TLS) 암호화**, DB 접속 `sslmode=require`
 - RDS **퍼블릭 접근 차단**, DB·Redis는 Backend SG에서만 접근
 - 입력 검증: `userId`는 `[A-Za-z0-9_-]{1,64}`만 허용 (Pydantic validator)
-- 키 페어·SSH 포트 없이 Session Manager로 운영
+- 서버는 **사설 서브넷 · 공인 IP 없음**, 키 페어·SSH 포트 없이 Session Manager로 운영
+- **IMDSv2 강제**(Launch Template) — 메타데이터 서비스를 통한 자격증명 탈취(SSRF) 차단
+- ALB가 **잘못된 HTTP 헤더를 버리도록** 설정
 
 ---
 
@@ -89,6 +98,22 @@
 
 - CI: push·PR마다 **ruff 린트 → 문법 검사 → Postgres 컨테이너로 동시성 테스트**, 프론트는 JS 문법 + **nginx 설정 검사(nginx -t)**
 
+### 실측 결과 (2026-12-16, 3회 반복 동일)
+| 시나리오 | 201 발급 | 409 중복 | 410 소진 | DB 발급 행 | 남은 재고 |
+|---|---|---|---|---|---|
+| 재고 100 · 서로 다른 사용자 500명 동시 | **100** | 0 | **400** | 100 | **0** |
+| 같은 사용자 100번 동시 | **1** | **99** | 0 | 1 | 99 |
+
+➡️ 자세한 내용: [**docs/test-results.md**](docs/test-results.md)
+
+### 🔐 보안 자동 점검 (CI `security` 잡)
+| 도구 | 점검 대상 | 결과 |
+|---|---|---|
+| bandit | Python 코드 취약점 (SAST) | 중·고위험 0건 |
+| pip-audit | 의존성 CVE (SCA) | starlette 취약점 14건 발견 → **FastAPI 업그레이드로 0건** |
+| cfn-lint | CloudFormation 문법·모범 사례 | 오류 0건 |
+| checkov | CloudFormation 보안 설정 | 15건 실패 → **수정 후 통과 41 · 실패 0 · 사유 기록한 예외 7** |
+
 ### 부하 테스트 (k6)
 | 시나리오 | 조건 | 기대 결과 |
 |---|---|---|
@@ -96,7 +121,6 @@
 | 중복(T2) | 같은 사용자 100건, VU 100 | 201 × 1 / 409 × 99 |
 | 캐시 | 재고 조회 반복 | cache hit 비율 확인 |
 
-> 📸 **증적**: 실행 결과 캡처를 `docs/` 폴더에 추가 예정 (k6 결과 · CI 통과 · ALB 접속 화면 · AWS 콘솔)
 
 ---
 
@@ -118,4 +142,5 @@ aws cloudformation delete-stack --stack-name coupon
 ## 💡 배운 점 · 개선 방향
 - 선착순처럼 **경쟁이 심한 쓰기는 애플리케이션 락이 아니라 DB 트랜잭션·제약**으로 정합성을 지켜야 한다는 것
 - 캐시는 성능 도구일 뿐 **진실의 원천(DB)을 대신하지 않도록** 무효화 시점과 장애 대체를 설계
-- 개선 예정: RDS Multi-AZ · Redis 자동 장애 조치, Auto Scaling, HTTPS(ACM), WAF, Terraform 전환
+- 보안 점검 도구가 찾은 문제를 **고칠 것은 고치고, 받아들일 위험은 사유를 남기는 것**이 실무형 대응이라는 것
+- 개선 예정: HTTPS(ACM) · WAF, RDS Multi-AZ · 캐시 자동 장애 조치, 캐시 AUTH 토큰, Auto Scaling, Terraform 전환
