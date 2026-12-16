@@ -49,3 +49,23 @@ jobs:
         run: |
           docker run --rm -v "$PWD/frontend/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
             nginx:stable nginx -t
+
+  security:
+    # DevSecOps: 코드 · 의존성 · 인프라 코드를 매 push/PR 마다 자동 점검
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install bandit==1.9.4 pip-audit==2.10.1 checkov==3.4.15 cfn-lint==1.63.0
+      - name: SAST - bandit (Python 코드 취약점)
+        run: bandit -r backend/app -ll
+      - name: SCA - pip-audit (의존성 CVE)
+        run: |
+          pip-audit -r backend/requirements.txt
+          pip-audit -r backend/requirements-dev.txt
+      - name: IaC lint - cfn-lint (CloudFormation 문법·모범 사례)
+        run: cfn-lint infra/coupon-stack.yaml
+      - name: IaC security - checkov (CloudFormation 보안 설정)
+        run: checkov -f infra/coupon-stack.yaml --framework cloudformation --compact --quiet
