@@ -167,18 +167,113 @@ flowchart TB
 
 ---
 
-## 🚀 배포 · 실행
+## 🚀 실행 · 검증 방법
+
+> 단계마다 **명령 → 확인할 것 → 실제 결과**를 적었습니다.
+> - **로컬 결과**: 2026-12-17에 이 저장소 코드로 직접 다시 실행한 값
+> - **AWS 결과**: 2026-10 팀 프로젝트 때 실제 AWS 환경에서 측정한 값 (지금은 비용 때문에 스택을 지운 상태)
+
+### 1. 로컬에서 돌려보기 — AWS 비용 없이 핵심 동작 확인
+
+준비물: Python 3.11 이상, PostgreSQL, Redis(없어도 됨 — 캐시 없이 DB로 동작)
 
 ```bash
-# 1) DB 비밀번호를 SSM SecureString으로 먼저 등록 (값은 직접 입력)
-# 2) CloudFormation 스택 생성
-aws cloudformation deploy --template-file infra/coupon-stack.yaml \
-  --stack-name coupon --capabilities CAPABILITY_IAM
-# 3) 출력값 AppUrl 로 접속, k6 부하 테스트
-k6 run -e BASE=http://<AppUrl> scripts/k6_issue.js
-# 4) 실습 후 삭제 (NAT·RDS·ElastiCache 과금)
-aws cloudformation delete-stack --stack-name coupon
+# DB 만들고 스키마·초기 재고(100) 넣기
+createdb coupon && createdb coupon_test
+psql -d coupon -f scripts/schema.sql
+psql -d coupon -v qty=100 -f scripts/reset.sql
+
+# 자동 테스트 (동시성 테스트는 coupon_test DB를 사용)
+cd backend && pip install -r requirements-dev.txt
+TEST_DATABASE_URL=postgresql://<user>:<pw>@localhost:5432/coupon_test pytest -q
+
+# API 서버 실행 (로컬에서만 DB_PASSWORD 환경 변수 허용, AWS에서는 SSM에서 읽음)
+DB_HOST=localhost DB_USER=<user> DB_PASSWORD=<pw> CACHE_ENABLED=true \
+  uvicorn app.main:app --port 8000 --workers 2
+
+# 다른 터미널에서 동시 요청 보내기 (요청 전마다 reset.sql로 재고 100으로 되돌림)
+python scripts/local_burst.py sold 500   # 서로 다른 사용자 500명
+python scripts/local_burst.py dup 100    # 같은 사용자 100번
 ```
+
+| 확인할 것 | 확인 방법 | 실제 결과 (2026-12-17) |
+|---|---|---|
+| 자동 테스트 | `pytest -q` | **14 passed** (동시성 테스트 2개 포함) |
+| 서버가 떴나 | `curl localhost:8000/healthz` | `{"status":"ok"}` |
+| 재고 이상 발급 안 되나 | `local_burst.py sold 500` 후 DB 조회 | **201 × 100 / 410 × 400**, 남은 재고 **0**, DB 발급 100건 = 사용자 100명 |
+| 중복 발급 안 되나 | `local_burst.py dup 100` 후 DB 조회 | **201 × 1 / 409 × 99**, DB 발급 **1건** |
+| 캐시가 DB를 막아주나 | 조회 200번 후 `curl localhost:8000/api/stats` | `cache_hit 199, cache_miss 1, db_read 1` → DB는 **1번만** 읽음 |
+| 캐시가 죽어도 되나 | Redis를 끄고 `curl localhost:8000/api/events/1` | 에러 없이 `"source":"db"`로 응답, `cache_error`만 증가 |
+
+> `/api/stats`는 워커(프로세스)마다 따로 셉니다. 캐시 수치는 `--workers 1`로 띄워서 쟀습니다.
+
+### 2. AWS에 배포하기
+
+준비물: AWS CLI(로그인, 리전 `ap-northeast-2`), k6
+
+```bash
+# ① DB 비밀번호를 SSM에 암호화해서 저장 — 템플릿과 서버가 둘 다 여기서 읽음 (코드·템플릿에 평문 없음)
+aws ssm put-parameter --name /coupon/db/password --type SecureString --value '<원하는 비밀번호>'
+
+# ② 스택 생성 (VPC·ALB·EC2·RDS·ElastiCache·NAT)
+aws cloudformation deploy --template-file infra/coupon-stack.yaml \
+  --stack-name coupon --capabilities CAPABILITY_IAM \
+  --parameter-overrides InstanceType=t3.small InitialQty=100
+
+# ③ 접속 주소와 서버 ID 확인
+aws cloudformation describe-stacks --stack-name coupon \
+  --query "Stacks[0].Outputs" --output table
+```
+
+| 확인할 것 | 확인 방법 |
+|---|---|
+| 스택이 다 만들어졌나 | 상태 `CREATE_COMPLETE` |
+| 서비스가 뜨나 | 출력값 `AppUrl`을 브라우저로 열기, `curl http://<AppUrl>/api/events/1` → 남은 재고 = `InitialQty` |
+| 서버가 정상인가 | EC2 → 대상 그룹에서 백엔드 **healthy** |
+| 서버 초기화가 끝났나 | Session Manager로 백엔드 접속(SSH 포트 안 열림) → `/var/log/coupon-init.log` |
+| 비밀번호가 안 새나 | RDS·백엔드 모두 SSM에서 읽음, 서버 IAM 권한은 비밀번호 파라미터 하나만 읽을 수 있음 |
+
+### 3. 부하·장애 테스트 (AWS)
+
+```bash
+# 테스트마다 재고 초기화 — 백엔드 서버에 Session Manager로 접속해서
+PGPASSWORD=$(aws ssm get-parameter --name /coupon/db/password --with-decryption \
+  --query Parameter.Value --output text) \
+  psql -h <DbEndpoint> -U coupon -d coupon -v qty=100 -f /opt/src/scripts/reset.sql
+
+# 내 PC에서
+k6 run -e BASE=http://<AppUrl> scripts/k6_issue.js                  # 선착순
+k6 run -e BASE=http://<AppUrl> -e SCENARIO=dup scripts/k6_issue.js  # 중복 발급
+k6 run -e BASE=http://<AppUrl> scripts/k6_cache.js                  # 조회 + 캐시
+curl http://<AppUrl>/api/stats                                      # 캐시 적중·DB 조회 수
+
+# 장애 테스트
+aws ec2 stop-instances --instance-ids <백엔드 2호기 ID>              # 백엔드 장애
+aws rds reboot-db-instance --db-instance-identifier <DB ID> --force-failover   # DB 장애 (Multi-AZ일 때)
+```
+
+| 시나리오 | 기대 결과 | 실제 결과 (2026-10, 팀 프로젝트 AWS 환경) |
+|---|---|---|
+| 선착순 | 재고만큼만 발급 | 쿠폰 10장에 2,000명 동시 → **정확히 10건**, 에러 0건 |
+| 중복 발급 | 1건만 발급 | 같은 사용자 50번 → **1장** |
+| 조회 부하 | DB 부담 최소 | 39,000건 중 DB 도달 **63건** (캐시 적중 99.8%), p99 < 0.1초, 에러 0건 |
+| 백엔드 장애 | 남은 서버가 처리 | 2호기 중지 → 약 **28초** 후 ALB가 제외, 이후 실패 없음 |
+| DB 장애 | 자동 복구 | 재부팅(장애 조치) 4회 모두 **13초 이내** 복구, Primary 2b → 2a 이동 확인 |
+
+> 이 저장소 템플릿은 비용 때문에 **백엔드 1대 · RDS 단일 AZ**가 기본값입니다. 테스트 당시 구성은 백엔드 2대(2a·2b) + RDS Multi-AZ였습니다.
+
+### 4. 정리 — 과금 방지
+
+```bash
+aws cloudformation delete-stack --stack-name coupon
+aws cloudformation wait stack-delete-complete --stack-name coupon
+aws ssm delete-parameter --name /coupon/db/password
+```
+
+| 확인할 것 | 확인 방법 |
+|---|---|
+| 스택이 지워졌나 | `aws cloudformation describe-stacks --stack-name coupon` → "does not exist" |
+| 돈 나가는 게 안 남았나 | 콘솔에서 NAT Gateway·RDS·ElastiCache·탄력적 IP가 비어 있는지 |
 
 ---
 
